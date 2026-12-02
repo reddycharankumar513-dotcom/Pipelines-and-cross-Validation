@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+import app as app_module
 from app import app
 from src.pipeline import (
     CATEGORICAL_FEATURES,
@@ -62,6 +64,8 @@ def test_api_endpoints(tmp_path: Path, monkeypatch) -> None:
     metrics_path = tmp_path / "metrics.json"
     monkeypatch.setenv("MODEL_PATH", str(model_path))
     monkeypatch.setenv("METRICS_PATH", str(metrics_path))
+    app.state.model = None
+    app.state.metrics = None
 
     sample_customer = {
         "age": 52,
@@ -75,6 +79,10 @@ def test_api_endpoints(tmp_path: Path, monkeypatch) -> None:
     }
 
     with TestClient(app) as client:
+        home_resp = client.get("/")
+        assert home_resp.status_code == 200
+        assert "Leak-Free Customer Churn Pipeline" in home_resp.text
+
         health_resp = client.get("/health")
         assert health_resp.status_code == 200
         assert health_resp.json() == {"status": "ok", "model_loaded": True}
@@ -99,3 +107,29 @@ def test_api_endpoints(tmp_path: Path, monkeypatch) -> None:
 
         bad_resp = client.post("/predict", json={**sample_customer, "age": -5})
         assert bad_resp.status_code == 422
+
+
+def test_readonly_filesystem_and_lazy_load(tmp_path: Path, monkeypatch) -> None:
+    """Ensure serverless cold starts never crash if disk writes fail or lifespan is skipped."""
+    ro_dir = tmp_path / "readonly"
+    monkeypatch.setenv("MODEL_PATH", str(ro_dir / "churn_pipeline.joblib"))
+    monkeypatch.setenv("METRICS_PATH", str(ro_dir / "metrics.json"))
+    monkeypatch.setattr(
+        app_module,
+        "_tmp_cache_paths",
+        lambda: (ro_dir / "tmp_model.joblib", ro_dir / "tmp_metrics.json"),
+    )
+
+    def fail_mkdir(self, *args, **kwargs):
+        raise OSError(errno.EROFS, "Read-only file system")
+
+    monkeypatch.setattr(Path, "mkdir", fail_mkdir)
+    app.state.model = None
+    app.state.metrics = None
+
+    # TestClient without `with` skips lifespan, simulating serverless adapters without lifespan.
+    client = TestClient(app)
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert client.get("/health").json() == {"status": "ok", "model_loaded": True}
+    assert "test_accuracy" in client.get("/metrics").json()
